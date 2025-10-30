@@ -16,6 +16,7 @@
  */
 
 #include "reach_cex.h"
+#include <regex>
 
 namespace reach
 {
@@ -48,7 +49,8 @@ void CEX::print (ofstream& out, int length, InstL& propList) {
 			idx = (length - c.step - 1);
 		assert(idx >= 0);
 		assert(idx <= length);
-		c.isinput &= is_input(c.input);
+		c.isinput = is_input(c.input);
+		AVR_LOG(8, 1, c.to_string() << endl);
 
 		InstToMpzM::iterator mit;
 		if (c.isinput) {
@@ -74,6 +76,7 @@ void CEX::print (ofstream& out, int length, InstL& propList) {
 		if (c.constant->get_size() != 1) {
 			mpz_class* val = c.constant->get_ival();
 			if (val != INVALID_SMPZ) {
+				AVR_LOG(8, 1, "Value for " << *c.input << " with constant " << *c.constant << " is " << *val << endl);
 				if (c.isinput)
 					statev[idx].first[c.input] = *val;
 				else
@@ -85,6 +88,7 @@ void CEX::print (ofstream& out, int length, InstL& propList) {
 		}
 		else {
 			int val = c.constant->get_bval();
+			AVR_LOG(8, 1, "Value for " << *c.input << " with constant " << *c.constant << " is " << val << endl);
 			if (val == 1) {
 				if (c.isinput)
 					statev[idx].first[c.input] =  mpz_class("1", 10);
@@ -105,7 +109,6 @@ void CEX::print (ofstream& out, int length, InstL& propList) {
 
 //	out << "Length: " << length << "\n\n";
 	for (int i = 0; i <= length; i++) {
-		if (i == 0)
 		{
 			process_step(out, statev[i].second, i, false);
 //			out << "#" << i << "\n";
@@ -130,11 +133,18 @@ void CEX::process_step(ofstream& out, InstToMpzM& inMap, int idx, bool isinput) 
 
 	map < int, list < pair < string, string > > > idMap;
 	for (auto& m: inMap) {
+		if (!isinput && idx != 0) {
+			if (Inst::_s_inp.find(m.first) == Inst::_s_inp.end()) {
+				continue;
+			}
+		}
+
 		int id = get_id(m.first);
-		string val = get_string(m.first, m.second);
+		string val = m.second.get_str(2);
 		ostringstream tmp;
 		tmp << *(m.first);
 		string name = tmp.str();
+
 
 		if (m.first->get_sort_type() == arraytype) {
 			SORT* d = m.first->get_sort_domain();
@@ -143,28 +153,50 @@ void CEX::process_step(ofstream& out, InstToMpzM& inMap, int idx, bool isinput) 
 			assert(r->type == bvtype);
 			int width = d->sz;
 			int size = r->sz;
-			int maxaddress = pow(2, width) - 1;
-			for (int i = maxaddress; i >= 0; i--) {
-				string data_str = val.substr(i*size, size);
-				Inst* address = NumInst::create(maxaddress - i, width, SORT());
-				mpz_class* valn = NumInst::as(address)->get_mpz();
-				string addr_str = get_string(address, *valn);
 
-				idMap[id].push_back(make_pair(name, "[" + addr_str + "] " + data_str));
+			string defstr = "0";
+			map < string, string > vMap;
+			(m.first)->get_sort().read_array_value(val, defstr, vMap);
+			bool isDefZero = true;
+			for (char c : defstr) {
+				if (c != '0') {
+					isDefZero = false;
+					break;
+				}
+			}
+			if (isDefZero) {
+				for (const auto& pair : vMap) {
+					string addr_str = pair.first;
+					string data_str = pair.second;
+					idMap[id].push_back(make_pair(name, "[" + addr_str + "] " + data_str));
+				}
+			} else {
+				long maxaddress = pow(2, width) - 1;
+				for (long i = maxaddress; i >= 0; i--) {
+					Inst* address = NumInst::create(maxaddress - i, width, SORT());
+					string addr_str = d->cast(NumInst::as(address)->get_mpz()->get_str(2));
+					string data_str = defstr;
+					auto it = vMap.find(addr_str);
+					if (it != vMap.end()) {
+						data_str = it->second;
+					}
+					idMap[id].push_back(make_pair(name, "[" + addr_str + "] " + data_str));
+				}
 			}
 		}
-		else
+		else {
+			val = m.first->get_sort().cast(val);
 			idMap[id].push_back(make_pair(name, val));
+		}
 	}
 	for (auto& m: idMap) {
 		int id = m.first;
 		list < pair < string, string > >& rhs = m.second;
-		if (id < 0 || rhs.size() == 1) {
+		if (id < 0) {
 			for (auto& entry: rhs)
 				out << id << " " << entry.second << " |" << entry.first << "|" << label << idx << "\n";
 		}
 		else {
-			assert (rhs.size() > 1);
 			string name = rhs.front().first;
 			int sz = -1;
 
@@ -178,7 +210,12 @@ void CEX::process_step(ofstream& out, InstToMpzM& inMap, int idx, bool isinput) 
 			string prefix = name.substr(0, pos - 1);
 
 			pos = prefix.find_last_of("$");
-			assert (pos != string::npos);
+			if (pos == string::npos) {
+				for (auto& entry: rhs)
+					out << id << " " << entry.second << " |" << entry.first << "|" << label << idx << "\n";
+				continue;
+			}
+
 			sz = stoi(prefix.substr(pos+1));
 			string signame = prefix.substr(0, pos);
 			assert(sz > 0);
@@ -219,27 +256,37 @@ void CEX::process_step(ofstream& out, InstToMpzM& inMap, int idx, bool isinput) 
 
 string CEX::get_string (Inst* lhs, mpz_class& val) {
 	string s = val.get_str(2);
-	str_extend(s, lhs->get_size());
+	if (lhs->get_sort_type() == arraytype) {
+		SORT* d = lhs->get_sort_domain();
+		SORT* r = lhs->get_sort_range();
+		assert(d->type == bvtype);
+		assert(r->type == bvtype);
+		int width = d->sz;
+		int size = r->sz;
+		long maxaddress = pow(2, width) - 1;
+		str_extend(s, (maxaddress+1) * size);
+	} else {
+		str_extend(s, lhs->get_size());
+	}
 	return s;
 }
 
-void CEX::str_extend (string& s, int sz) {
-	int insz = s.length();
-	for (int i = insz; i < sz; i++) {
+void CEX::str_extend (string& s, long sz) {
+	long insz = s.length();
+	for (long i = insz; i < sz; i++) {
 		s = "0" + s;
 	}
 }
 
 bool CEX::is_input(Inst* v) {
-	SigInst* sig = SigInst::as(v);
-	if (sig) {
-		string name = sig->get_name();
-		if (name.length() > 3) {
-			if (name[0] == '_' && name[1] == 'i') {
-				return true;
-			}
-		}
-		if (Inst::_s_inp.find(sig) != Inst::_s_inp.end()) {
+	ostringstream tmp;
+	tmp << *(v);
+	string name = tmp.str();
+
+	if (name.length() > 3) {
+		int id = get_id(v);
+		string prefix = "_i" + to_string(id) + "_";
+		if (name.rfind(prefix, 0) == 0) {
 			return true;
 		}
 	}
